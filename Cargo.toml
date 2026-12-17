@@ -1,0 +1,31 @@
+[package]
+name = "suyori-plugin-mapping-ids"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/suyori-project/plugin-mapping-ids"
+homepage = "https://github.com/suyori-project/docs"
+description = "External ID and episode-offset mapping plugin for Suyori"
+
+[lib]
+name = "suyori_plugin_mapping_ids"
+path = "src/lib.rs"
+
+[[bin]]
+name = "suyori-plugin-mapping-ids"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "df1619814c5ca4120f066ac4f7e5702a2e80d9fd" }
+suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "df1619814c5ca4120f066ac4f7e5702a2e80d9fd" }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[dev-dependencies]
+http = "1"
