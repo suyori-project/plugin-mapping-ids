@@ -1,6 +1,6 @@
 //! Configuration types and environment loading for `suyori-plugin-mapping-ids`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use suyori_contracts::buffa_types::google::protobuf::{Struct, value::Kind};
 use suyori_plugin_sdk::ConfigValidation;
@@ -15,6 +15,12 @@ pub const DEFAULT_MAX_BATCH_SIZE: u32 = 500;
 pub struct MappingPluginConfig {
     /// Optional path to a local JSON dataset file (`SUYORI_MAPPING_DATASET_FILE`).
     pub dataset_file: Option<PathBuf>,
+    /// Optional list of local JSON dataset files (`SUYORI_MAPPING_DATASET_PATHS` /
+    /// `MAPPING_DATASET_PATHS`), merged in order alongside `dataset_file`.
+    pub dataset_paths: Vec<PathBuf>,
+    /// Optional path to a JSON episode-offset rules file (`SUYORI_MAPPING_EPISODE_RULES_PATH` /
+    /// `MAPPING_EPISODE_RULES_PATH`).
+    pub episode_rules_path: Option<PathBuf>,
     /// Optional inline JSON dataset content (used when embedding or in tests).
     pub inline_json: Option<String>,
     /// Maximum number of source IDs accepted in a single `BatchResolveIds` request.
@@ -25,6 +31,8 @@ impl Default for MappingPluginConfig {
     fn default() -> Self {
         Self {
             dataset_file: None,
+            dataset_paths: Vec::new(),
+            episode_rules_path: None,
             inline_json: None,
             max_batch_size: DEFAULT_MAX_BATCH_SIZE,
         }
@@ -36,16 +44,25 @@ impl MappingPluginConfig {
     pub fn from_env() -> Result<Self, MappingError> {
         let mut cfg = Self::default();
 
-        if let Ok(path) = std::env::var("SUYORI_MAPPING_DATASET_FILE")
-            && !path.trim().is_empty()
-        {
-            cfg.dataset_file = Some(PathBuf::from(path.trim()));
+        if let Some(path) = env_non_empty(&["SUYORI_MAPPING_DATASET_FILE"]) {
+            cfg.dataset_file = Some(PathBuf::from(path));
         }
 
-        if let Ok(raw) = std::env::var("SUYORI_MAPPING_MAX_BATCH_SIZE")
-            && !raw.trim().is_empty()
+        if let Some(raw_paths) =
+            env_non_empty(&["SUYORI_MAPPING_DATASET_PATHS", "MAPPING_DATASET_PATHS"])
         {
-            cfg.max_batch_size = raw.trim().parse::<u32>().map_err(|err| {
+            cfg.dataset_paths = parse_path_list(&raw_paths);
+        }
+
+        if let Some(rules_path) = env_non_empty(&[
+            "SUYORI_MAPPING_EPISODE_RULES_PATH",
+            "MAPPING_EPISODE_RULES_PATH",
+        ]) {
+            cfg.episode_rules_path = Some(PathBuf::from(rules_path));
+        }
+
+        if let Some(raw) = env_non_empty(&["SUYORI_MAPPING_MAX_BATCH_SIZE"]) {
+            cfg.max_batch_size = raw.parse::<u32>().map_err(|err| {
                 MappingError::Config(format!(
                     "invalid SUYORI_MAPPING_MAX_BATCH_SIZE `{raw}`: {err}"
                 ))
@@ -65,32 +82,173 @@ impl MappingPluginConfig {
         }
         Ok(())
     }
+
+    /// Return all deduplicated configured dataset file paths (`dataset_file` + `dataset_paths`).
+    pub fn configured_dataset_paths(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(single) = &self.dataset_file {
+            out.push(single.clone());
+        }
+        for path in &self.dataset_paths {
+            if !out.contains(path) {
+                out.push(path.clone());
+            }
+        }
+        out
+    }
+
+    /// Whether at least one dataset file, inline JSON payload, or episode-rules file is configured.
+    pub fn has_configured_sources(&self) -> bool {
+        self.dataset_file.is_some()
+            || !self.dataset_paths.is_empty()
+            || self.episode_rules_path.is_some()
+            || self.inline_json.is_some()
+    }
 }
 
 /// Validate declarative configuration passed via `PluginService::ValidateConfig`.
 pub fn validate_declarative_config(config: Option<&Struct>) -> ConfigValidation {
-    let mut result = ConfigValidation::ok();
-    let Some(cfg) = config else {
-        return result;
-    };
+    validate_declarative_config_with_state(config, true, true)
+}
 
-    if let Some(val) = cfg.fields.get("dataset_file") {
-        match &val.kind {
-            Some(Kind::StringValue(raw)) if !raw.trim().is_empty() => {}
-            _ => {
-                result = result.with_error("dataset_file must be a non-empty string");
+/// Validate declarative configuration while also checking operational readiness against the
+/// currently loaded dataset state.
+pub fn validate_declarative_config_with_state(
+    config: Option<&Struct>,
+    has_loaded_mappings: bool,
+    has_configured_sources: bool,
+) -> ConfigValidation {
+    let mut result = ConfigValidation::ok();
+    let mut provided_source_path = false;
+
+    if let Some(cfg) = config {
+        if let Some(val) = cfg.fields.get("dataset_file") {
+            match &val.kind {
+                Some(Kind::StringValue(raw)) if !raw.trim().is_empty() => {
+                    provided_source_path = true;
+                    check_readable_file(Path::new(raw.trim()), "dataset_file", &mut result);
+                }
+                _ => {
+                    result = result.with_error("dataset_file must be a non-empty string");
+                }
+            }
+        }
+
+        if let Some(val) = cfg.fields.get("dataset_paths") {
+            match &val.kind {
+                Some(Kind::StringValue(raw)) if !raw.trim().is_empty() => {
+                    let paths = parse_path_list(raw);
+                    if paths.is_empty() {
+                        result = result.with_error("dataset_paths must contain at least one path");
+                    } else {
+                        provided_source_path = true;
+                        for path in paths {
+                            check_readable_file(&path, "dataset_paths", &mut result);
+                        }
+                    }
+                }
+                Some(Kind::ListValue(list)) => {
+                    if list.values.is_empty() {
+                        result = result.with_warning("dataset_paths is empty");
+                    }
+                    for item in &list.values {
+                        match &item.kind {
+                            Some(Kind::StringValue(raw)) if !raw.trim().is_empty() => {
+                                provided_source_path = true;
+                                check_readable_file(
+                                    Path::new(raw.trim()),
+                                    "dataset_paths",
+                                    &mut result,
+                                );
+                            }
+                            _ => {
+                                result = result
+                                    .with_error("dataset_paths entries must be non-empty strings");
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    result = result
+                        .with_error("dataset_paths must be a string or list of file path strings");
+                }
+            }
+        }
+
+        if let Some(val) = cfg.fields.get("episode_rules_path") {
+            match &val.kind {
+                Some(Kind::StringValue(raw)) if !raw.trim().is_empty() => {
+                    provided_source_path = true;
+                    check_readable_file(Path::new(raw.trim()), "episode_rules_path", &mut result);
+                }
+                _ => {
+                    result = result.with_error("episode_rules_path must be a non-empty string");
+                }
+            }
+        }
+
+        if let Some(val) = cfg.fields.get("max_batch_size") {
+            match &val.kind {
+                Some(Kind::NumberValue(n)) if *n >= 1.0 && n.is_finite() => {}
+                _ => {
+                    result = result.with_error("max_batch_size must be a positive number");
+                }
             }
         }
     }
 
-    if let Some(val) = cfg.fields.get("max_batch_size") {
-        match &val.kind {
-            Some(Kind::NumberValue(n)) if *n >= 1.0 && n.is_finite() => {}
-            _ => {
-                result = result.with_error("max_batch_size must be a positive number");
-            }
-        }
+    if !provided_source_path && !has_loaded_mappings && !has_configured_sources {
+        result = result.with_warning(
+            "no mapping dataset paths configured; plugin has 0 mappings until datasets are provided",
+        );
     }
 
     result
+}
+
+fn check_readable_file(path: &Path, field: &str, result: &mut ConfigValidation) {
+    if !path.exists() {
+        let updated = std::mem::replace(result, ConfigValidation::ok())
+            .with_error(format!("{field} path `{}` does not exist", path.display()));
+        *result = updated;
+    } else if !path.is_file() {
+        let updated = std::mem::replace(result, ConfigValidation::ok()).with_error(format!(
+            "{field} path `{}` is not a regular file",
+            path.display()
+        ));
+        *result = updated;
+    }
+}
+
+fn env_non_empty(keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Parse a comma-separated (or Unix `:`-separated) list of dataset file paths.
+pub fn parse_path_list(raw: &str) -> Vec<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let sep = if trimmed.contains(',') {
+        ','
+    } else if trimmed.contains(':') && !Path::new(trimmed).exists() {
+        ':'
+    } else {
+        ','
+    };
+    trimmed
+        .split(sep)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }

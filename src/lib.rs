@@ -1,8 +1,9 @@
 //! Suyori v1 ConnectRPC external-ID mapping plugin (`mapping_ids`).
 //!
 //! Loads declarative JSON external-ID cross-mapping datasets—supporting both Fribb-style
-//! `anime-lists` entries and native Suyori entries with `episode_rules`—while preserving strict
-//! `Anime`, `Show`, and `Movie` domain separation and deterministic SHA-256 dataset revisions.
+//! `anime-lists` entries (including array/boolean/null fields) and native Suyori entries with
+//! bidirectional `episode_rules`—while preserving strict `Anime`, `Show`, and `Movie` domain
+//! separation and deterministic SHA-256 dataset revisions.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -58,4 +59,21 @@ pub fn build_router(config: MappingPluginConfig) -> Router {
     PluginServer::with_lifecycle(plugin.clone())
         .register(|router| Arc::new(plugin).register(router))
         .into_router()
+}
+
+/// Build a validated [`suyori_plugin_sdk::axum::Router`] serving `GET /healthz` alongside
+/// `PluginService` and `MappingPluginService`.
+pub fn try_build_axum_router(
+    config: MappingPluginConfig,
+) -> Result<suyori_plugin_sdk::axum::Router, MappingError> {
+    Ok(try_build_server(config)?.into_axum_router())
+}
+
+/// Build an infallible [`suyori_plugin_sdk::axum::Router`] serving `GET /healthz` alongside
+/// `PluginService` and `MappingPluginService` for multiplexed hosts.
+pub fn build_axum_router(config: MappingPluginConfig) -> suyori_plugin_sdk::axum::Router {
+    let plugin = MappingIdsPlugin::new_infallible(config);
+    PluginServer::with_lifecycle(plugin.clone())
+        .register(|router| Arc::new(plugin).register(router))
+        .into_axum_router()
 }
