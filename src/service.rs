@@ -19,21 +19,17 @@ use suyori_plugin_sdk::{ConfigValidation, HealthReport, ManifestBuilder, PluginL
 use crate::MappingError;
 use crate::config::{MappingPluginConfig, validate_declarative_config_with_state};
 use crate::dataset::MappingDataset;
+use crate::refresh::{self, Snapshot};
 
 /// Canonical Suyori plugin manifest identifier for external-ID cross-mapping.
 pub const PLUGIN_ID: &str = "mapping_ids";
-
-#[derive(Debug, Clone)]
-struct DatasetState {
-    dataset: Arc<MappingDataset>,
-    load_warning: Option<String>,
-}
 
 #[derive(Debug)]
 struct MappingInner {
     manifest: PluginManifest,
     config: MappingPluginConfig,
-    state: RwLock<DatasetState>,
+    state: Arc<RwLock<Snapshot>>,
+    _refresh: refresh::Task,
     max_batch_size: u32,
 }
 
@@ -48,47 +44,38 @@ impl MappingIdsPlugin {
     /// Construct a validated mapping plugin instance, loading all configured datasets if present.
     pub fn try_new(config: MappingPluginConfig) -> Result<Self, MappingError> {
         config.validate()?;
-        let dataset = load_dataset(&config)?;
-        let manifest = build_manifest()?;
+        let manifest = build_manifest(&config)?;
+        let state = Arc::new(RwLock::new(Snapshot::load(&config)?));
+        let worker = refresh::start(&config, Arc::downgrade(&state))?;
         let max_batch_size = config.max_batch_size;
-
         Ok(Self {
             inner: Arc::new(MappingInner {
                 manifest,
                 config,
-                state: RwLock::new(DatasetState {
-                    dataset: Arc::new(dataset),
-                    load_warning: None,
-                }),
+                state,
+                _refresh: worker,
                 max_batch_size,
             }),
         })
     }
 
-    /// Construct a mapping plugin instance without panicking, recording any dataset loading issue
-    /// as degraded health state if present.
+    /// Build the infallible host adapter. Invalid configuration never enables outbound requests.
     pub(crate) fn new_infallible(config: MappingPluginConfig) -> Self {
-        let max_batch_size = config.max_batch_size.max(1);
-        let (dataset, load_warning) = match load_dataset(&config) {
-            Ok(ds) => (ds, None),
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to load mapping dataset; falling back to empty dataset");
-                (MappingDataset::empty(), Some(err.to_string()))
-            }
-        };
-        let manifest = build_manifest().unwrap_or_else(|_| fallback_manifest());
-
-        Self {
-            inner: Arc::new(MappingInner {
-                manifest,
-                config,
-                state: RwLock::new(DatasetState {
-                    dataset: Arc::new(dataset),
-                    load_warning,
+        Self::try_new(config.clone()).unwrap_or_else(|_| {
+            tracing::warn!("mapping configuration or dataset invalid; starting degraded");
+            Self {
+                inner: Arc::new(MappingInner {
+                    manifest: fallback_manifest(),
+                    max_batch_size: config.max_batch_size.max(1),
+                    config,
+                    state: Arc::new(RwLock::new(Snapshot {
+                        dataset: Arc::new(MappingDataset::empty()),
+                        loaded: Default::default(),
+                    })),
+                    _refresh: refresh::Task::default(),
                 }),
-                max_batch_size,
-            }),
-        }
+            }
+        })
     }
 
     /// Reload all configured mapping datasets and episode rules from disk, atomically swapping the
@@ -103,37 +90,16 @@ impl MappingIdsPlugin {
     /// dataset on success and returning the new SHA-256 revision.
     pub fn reload_from_config(&self, config: &MappingPluginConfig) -> Result<String, MappingError> {
         config.validate()?;
-        let dataset = load_dataset(config)?;
-        let revision = dataset.revision().to_owned();
-        let mut guard = self
-            .inner
-            .state
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.dataset = Arc::new(dataset);
-        guard.load_warning = None;
-        Ok(revision)
+        Snapshot::load(config)?.install(&self.inner.state)
     }
 
-    fn current_state(&self) -> DatasetState {
+    fn current_state(&self) -> Snapshot {
         self.inner
             .state
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
-}
-
-fn load_dataset(config: &MappingPluginConfig) -> Result<MappingDataset, MappingError> {
-    let paths = config.configured_dataset_paths();
-    if paths.is_empty() && config.inline_json.is_none() && config.episode_rules_path.is_none() {
-        return Ok(MappingDataset::empty());
-    }
-    MappingDataset::from_sources(
-        &paths,
-        config.inline_json.as_deref(),
-        config.episode_rules_path.as_deref(),
-    )
 }
 
 impl PluginLifecycle for MappingIdsPlugin {
@@ -147,9 +113,7 @@ impl PluginLifecycle for MappingIdsPlugin {
         let configured_paths = self.inner.config.configured_dataset_paths().len();
         let has_sources = self.inner.config.has_configured_sources();
 
-        let report = if let Some(warning) = &state.load_warning {
-            HealthReport::degraded(format!("dataset fallback active: {warning}"))
-        } else if total_mappings == 0 && !has_sources {
+        let report = if total_mappings == 0 && !has_sources {
             HealthReport::degraded("no mapping datasets configured (0 mappings loaded)")
         } else if total_mappings == 0 {
             HealthReport::degraded("configured mapping datasets contain 0 mappings")
@@ -161,6 +125,11 @@ impl PluginLifecycle for MappingIdsPlugin {
             .with_detail("revision", state.dataset.revision().to_owned())
             .with_detail("total_mappings", total_mappings.to_string())
             .with_detail("configured_dataset_paths", configured_paths.to_string())
+            .with_detail(
+                "configured_dataset_urls",
+                self.inner.config.dataset_urls.len().to_string(),
+            )
+            .with_detail("loaded_remote_datasets", state.loaded.len().to_string())
     }
 
     async fn validate_config(&self, config: Option<&Struct>) -> ConfigValidation {
@@ -275,8 +244,8 @@ impl MappingPluginService for MappingIdsPlugin {
     }
 }
 
-fn build_manifest() -> Result<PluginManifest, MappingError> {
-    Ok(ManifestBuilder::new(
+fn build_manifest(config: &MappingPluginConfig) -> Result<PluginManifest, MappingError> {
+    let mut manifest = ManifestBuilder::new(
         PLUGIN_ID,
         "External ID Mapping",
         env!("CARGO_PKG_VERSION"),
@@ -286,8 +255,13 @@ fn build_manifest() -> Result<PluginManifest, MappingError> {
     .domain(MediaDomain::MEDIA_DOMAIN_ANIME)
     .domain(MediaDomain::MEDIA_DOMAIN_SHOW)
     .domain(MediaDomain::MEDIA_DOMAIN_MOVIE)
-    .supports_batching(true)
-    .build()?)
+    .supports_batching(true);
+    for source in refresh::sources(config)? {
+        if let Some(host) = source.url.domain() {
+            manifest = manifest.egress_host(host);
+        }
+    }
+    Ok(manifest.build()?)
 }
 
 fn fallback_manifest() -> PluginManifest {

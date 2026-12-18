@@ -102,7 +102,19 @@ impl MappingDataset {
         inline_json: Option<&str>,
         episode_rules_path: Option<&Path>,
     ) -> Result<Self, MappingError> {
+        Self::with_cached_sources(dataset_paths, inline_json, episode_rules_path, &[])
+    }
+
+    pub(crate) fn with_cached_sources(
+        dataset_paths: &[PathBuf],
+        inline_json: Option<&str>,
+        episode_rules_path: Option<&Path>,
+        cached: &[String],
+    ) -> Result<Self, MappingError> {
         let mut entries = Vec::new();
+        for raw in cached {
+            entries.extend(parse_dataset_str(raw)?);
+        }
         for path in dataset_paths {
             entries.extend(parse_dataset_file(path)?);
         }
@@ -290,7 +302,7 @@ fn parse_dataset_file(path: &Path) -> Result<Vec<NormalizedMappingEntry>, Mappin
     parse_dataset_str(&raw)
 }
 
-fn parse_dataset_str(raw: &str) -> Result<Vec<NormalizedMappingEntry>, MappingError> {
+pub(crate) fn parse_dataset_str(raw: &str) -> Result<Vec<NormalizedMappingEntry>, MappingError> {
     let doc: DatasetDocument = serde_json::from_str(raw)
         .map_err(|err| MappingError::Dataset(format!("invalid JSON mapping dataset: {err}")))?;
     let raw_entries = match doc {
