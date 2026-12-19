@@ -156,8 +156,12 @@ pub(crate) struct RawMappingEntry {
     pub(crate) thetvdb_id: Option<FlexibleId>,
     #[serde(default)]
     pub(crate) tvdb_id: Option<FlexibleId>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tmdb_ids")]
     pub(crate) themoviedb_id: Option<FlexibleId>,
+    #[serde(default)]
+    season: BTreeMap<String, u32>,
+    #[serde(default)]
+    episode_offset: BTreeMap<String, i32>,
     #[serde(default)]
     pub(crate) tmdb_id: Option<FlexibleId>,
     #[serde(default)]
@@ -166,6 +170,21 @@ pub(crate) struct RawMappingEntry {
     // Native Suyori episode offset rules:
     #[serde(default)]
     pub(crate) episode_rules: Vec<RawEpisodeRule>,
+}
+
+// Fribb uses {"tv": 123} or {"movie": [123, 456]}. The key describes
+// TMDB's catalog, never the Suyori domain of the source entry.
+fn tmdb_ids<'de, D: Deserializer<'de>>(de: D) -> Result<Option<FlexibleId>, D::Error> {
+    let value = match Value::deserialize(de)? {
+        Value::Object(mut object) => Value::Array(
+            ["tv", "movie"]
+                .into_iter()
+                .filter_map(|key| object.remove(key))
+                .collect(),
+        ),
+        other => other,
+    };
+    Ok(Some(FlexibleId::from_json_value(value)))
 }
 
 /// Normalize provider identifiers and common aliases (`thetvdb` -> `tvdb`, `themoviedb` -> `tmdb`).
@@ -236,6 +255,40 @@ pub(crate) fn normalize_entry(
         )?);
     }
 
+    if domain == DomainKey::Anime {
+        for provider in ["tvdb", "tmdb"] {
+            let season = raw.season.get(provider).copied();
+            let offset = raw.episode_offset.get(provider).copied();
+            if season.is_none() && offset.is_none() {
+                continue;
+            }
+            let Some(target) = ids.get(provider) else {
+                continue;
+            };
+            // Offsets convert entry-based episode numbers to season-based numbers.
+            // Do not apply them from one season-based catalog to another.
+            for source in ["anidb", "anilist", "mal", "kitsu"] {
+                if let Some(id) = ids.get(source) {
+                    episode_rules.push(super::NormalizedEpisodeRule {
+                        source_provider: Some(source.into()),
+                        source_value: Some(id.clone()),
+                        target_provider: provider.into(),
+                        target_value: target.clone(),
+                        target_domain: domain.as_str().into(),
+                        target_season: season,
+                        source_episode_start: 1,
+                        source_episode_end: None,
+                        episode_offset: offset.unwrap_or(0),
+                    });
+                }
+            }
+        }
+    }
+    // A row containing only one catalog ID cannot resolve to another
+    // provider. Do not count those rows as usable mappings in health.
+    if ids.len() < 2 && episode_rules.is_empty() {
+        return Ok(None);
+    }
     episode_rules.sort();
     episode_rules.dedup();
 

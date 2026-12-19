@@ -1,37 +1,52 @@
 # Suyori External ID Mapping Plugin
 
-Official external-ID cross-mapping and episode-offset plugin for [Suyori](https://github.com/suyori-project), licensed under `AGPL-3.0-or-later`.
+This plugin resolves IDs across media catalogs and converts episode numbering using season and offset rules. Lookups stay in the requested Anime, Show or Movie domain. Anime films remain Anime, even when a catalog lists them as movies.
 
-`suyori-plugin-mapping-ids` implements the Suyori v1 `MappingPluginService` contract across `Anime`, `Show`, and `Movie` domains. It loads declarative JSON mapping datasets—supporting real upstream Fribb `anime-list-full.json` shapes (strings, integers, arrays, booleans, and nulls) and native Suyori entries with bidirectional `episode_rules`—and reports a deterministic SHA-256 dataset revision via `GetDatasetRevision`.
+## Configure a dataset
 
-## Operational Readiness & Reload
+For an offline installation, mount a JSON dataset and set `MAPPING_DATASET_PATHS=/data/mappings.json`. The plugin reads [Fribb anime lists](https://github.com/Fribb/anime-lists) and [native Suyori mappings](tests/fixtures/sample-mappings.json). Local files and configured HTTPS datasets can be combined.
 
-- `HealthCheck` reports `DEGRADED` when zero mappings are loaded or no dataset paths are configured, and transitions to `HEALTHY` once mappings are loaded.
-- `ValidateConfig` warns when no dataset paths are configured and verifies file existence for any provided path fields.
-- `MappingIdsPlugin::reload_datasets()` reloads configured datasets from disk atomically without dropping the active dataset on parse failure.
+For automatic updates, mount a persistent cache directory writable by UID 65532 and set these variables.
 
-## Configuration
+```sh
+MAPPING_DATASET_URLS=https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json
+MAPPING_CACHE_DIR=/var/cache/suyori/mappings
+MAPPING_REFRESH_INTERVAL_SECS=86400
+```
 
-The standalone binary listens on `SUYORI_LISTEN_ADDR` (default `0.0.0.0:8081`), serves `GET /healthz` alongside ConnectRPC/gRPC procedures, and requires no outbound network access:
+No remote source is contacted until you opt in. The plugin loads cached data on startup and refreshes it in the background. It sends ETags when available and compares SHA-256 digests. An empty, malformed or oversized response leaves the last working cache in place. The same directory must be available after restart to serve mappings during an outage.
+
+`GET /healthz` and `PluginService.HealthCheck` report `healthy` when usable mappings are loaded and `degraded` when none are available. Check `total_mappings`, `loaded_remote_datasets` and `revision` in the health details. A new installation may be degraded until the first download finishes.
+
+## Settings
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `SUYORI_LISTEN_ADDR` | `0.0.0.0:8081` | Bind address for HTTP `/healthz` and ConnectRPC/gRPC traffic |
-| `SUYORI_MAPPING_DATASET_FILE` | *(unset)* | Local path to a single JSON mapping dataset file |
-| `MAPPING_DATASET_PATHS` / `SUYORI_MAPPING_DATASET_PATHS` | *(unset)* | Comma- or colon-separated list of JSON mapping dataset files to merge |
-| `MAPPING_EPISODE_RULES_PATH` / `SUYORI_MAPPING_EPISODE_RULES_PATH` | *(unset)* | Optional local JSON file containing episode-offset rules |
-| `SUYORI_MAPPING_MAX_BATCH_SIZE` | `500` | Maximum number of source IDs accepted in `BatchResolveIds` |
+| `SUYORI_LISTEN_ADDR` | `0.0.0.0:8081` | Standalone HTTP and ConnectRPC listener |
+| `SUYORI_MAPPING_DATASET_FILE` | Unset | Single local JSON file |
+| `MAPPING_DATASET_PATHS` | Unset | Local JSON files separated by commas or colons |
+| `MAPPING_EPISODE_RULES_PATH` | Unset | Additional local JSON episode rules |
+| `MAPPING_DATASET_URLS` | Unset | Up to eight comma-separated public HTTPS URLs, each limited to 16 MiB |
+| `MAPPING_CACHE_DIR` | Unset | Dedicated writable directory required for remote sources |
+| `MAPPING_REFRESH_INTERVAL_SECS` | `86400` | Delay between refreshes of local files and URLs, from 1 to 31536000 seconds |
+| `SUYORI_MAPPING_MAX_BATCH_SIZE` | `500` | Maximum source IDs per `BatchResolveIds` request |
 
-## Documentation & Contracts
+Each `MAPPING_*` variable also accepts a `SUYORI_` prefix, which takes precedence. Remote sources must use a public hostname on port 443. Redirects, credentials, query strings and fragments are rejected. DNS answers are checked for non-public addresses and pinned for each request.
 
-- Operator setup and plugin guides: [`suyori-project/docs`](https://github.com/suyori-project/docs)
-- API and plugin wire contracts: [`suyori-project/contracts`](https://github.com/suyori-project/contracts)
-- Contribution guidelines: [`CONTRIBUTING.md`](https://github.com/suyori-project/.github/blob/main/CONTRIBUTING.md)
+## Verification
 
-## Building and Testing
-
-```bash
+```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
+cargo deny check
 ```
+
+The optional live test downloads a pinned Fribb release and checks all mapping RPCs, an offline container restart, corrupt-cache rejection and recovery.
+
+```sh
+podman build -t localhost/suyori-mapping:test .
+python3 tests/container_refresh.py localhost/suyori-mapping:test
+```
+
+See the [wire contracts](https://github.com/suyori-project/contracts) and [contribution guide](https://github.com/suyori-project/.github/blob/main/CONTRIBUTING.md).

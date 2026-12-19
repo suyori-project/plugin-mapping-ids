@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use suyori_contracts::buffa_types::google::protobuf::{Struct, value::Kind};
 use suyori_plugin_sdk::ConfigValidation;
 
-use crate::MappingError;
+use crate::{MappingError, refresh};
 
 /// Default maximum batch size accepted by `BatchResolveIds`.
 pub const DEFAULT_MAX_BATCH_SIZE: u32 = 500;
@@ -18,6 +18,12 @@ pub struct MappingPluginConfig {
     /// Optional list of local JSON dataset files (`SUYORI_MAPPING_DATASET_PATHS` /
     /// `MAPPING_DATASET_PATHS`), merged in order alongside `dataset_file`.
     pub dataset_paths: Vec<PathBuf>,
+    /// Optional public HTTPS URLs for Fribb or Suyori mapping datasets.
+    pub dataset_urls: Vec<String>,
+    /// Dedicated writable cache directory, required when URLs are configured.
+    pub cache_dir: Option<PathBuf>,
+    /// Time in seconds between dataset refresh passes.
+    pub refresh_interval_secs: u64,
     /// Optional path to a JSON episode-offset rules file (`SUYORI_MAPPING_EPISODE_RULES_PATH` /
     /// `MAPPING_EPISODE_RULES_PATH`).
     pub episode_rules_path: Option<PathBuf>,
@@ -32,6 +38,9 @@ impl Default for MappingPluginConfig {
         Self {
             dataset_file: None,
             dataset_paths: Vec::new(),
+            dataset_urls: Vec::new(),
+            cache_dir: None,
+            refresh_interval_secs: 86_400,
             episode_rules_path: None,
             inline_json: None,
             max_batch_size: DEFAULT_MAX_BATCH_SIZE,
@@ -52,6 +61,22 @@ impl MappingPluginConfig {
             env_non_empty(&["SUYORI_MAPPING_DATASET_PATHS", "MAPPING_DATASET_PATHS"])
         {
             cfg.dataset_paths = parse_path_list(&raw_paths);
+        }
+
+        if let Some(raw) = env_non_empty(&["SUYORI_MAPPING_DATASET_URLS", "MAPPING_DATASET_URLS"]) {
+            cfg.dataset_urls = parse_urls(&raw);
+        }
+        cfg.cache_dir =
+            env_non_empty(&["SUYORI_MAPPING_CACHE_DIR", "MAPPING_CACHE_DIR"]).map(PathBuf::from);
+        if let Some(raw) = env_non_empty(&[
+            "SUYORI_MAPPING_REFRESH_INTERVAL_SECS",
+            "MAPPING_REFRESH_INTERVAL_SECS",
+        ]) {
+            cfg.refresh_interval_secs = raw.parse().map_err(|_| {
+                MappingError::Config(
+                    "MAPPING_REFRESH_INTERVAL_SECS must be a positive integer".into(),
+                )
+            })?;
         }
 
         if let Some(rules_path) = env_non_empty(&[
@@ -80,6 +105,7 @@ impl MappingPluginConfig {
                 "max_batch_size must be greater than zero".into(),
             ));
         }
+        refresh::sources(self)?;
         Ok(())
     }
 
@@ -101,6 +127,7 @@ impl MappingPluginConfig {
     pub fn has_configured_sources(&self) -> bool {
         self.dataset_file.is_some()
             || !self.dataset_paths.is_empty()
+            || !self.dataset_urls.is_empty()
             || self.episode_rules_path.is_some()
             || self.inline_json.is_some()
     }
@@ -122,6 +149,42 @@ pub fn validate_declarative_config_with_state(
     let mut provided_source_path = false;
 
     if let Some(cfg) = config {
+        let mut remote = MappingPluginConfig::default();
+        if let Some(val) = cfg.fields.get("dataset_urls") {
+            remote.dataset_urls = match &val.kind {
+                Some(Kind::StringValue(text)) => parse_urls(text),
+                Some(Kind::ListValue(list)) => list
+                    .values
+                    .iter()
+                    .map(|item| match &item.kind {
+                        Some(Kind::StringValue(url)) => url.trim().to_owned(),
+                        _ => String::new(),
+                    })
+                    .collect(),
+                _ => vec![String::new()],
+            };
+            provided_source_path = !remote.dataset_urls.is_empty();
+        }
+        if let Some(val) = cfg.fields.get("cache_dir") {
+            match &val.kind {
+                Some(Kind::StringValue(raw)) if !raw.trim().is_empty() => {
+                    remote.cache_dir = Some(PathBuf::from(raw.trim()))
+                }
+                _ => result = result.with_error("cache_dir must be a non-empty path"),
+            }
+        }
+        if let Some(val) = cfg.fields.get("refresh_interval_secs") {
+            match val.kind {
+                Some(Kind::NumberValue(n)) if n.fract() == 0.0 && n >= 1.0 => {
+                    remote.refresh_interval_secs = n as u64
+                }
+                _ => result = result.with_error("refresh_interval_secs must be a positive integer"),
+            }
+        }
+        if let Err(err) = remote.validate() {
+            result = result.with_error(err.to_string());
+        }
+
         if let Some(val) = cfg.fields.get("dataset_file") {
             match &val.kind {
                 Some(Kind::StringValue(raw)) if !raw.trim().is_empty() => {
@@ -199,7 +262,7 @@ pub fn validate_declarative_config_with_state(
 
     if !provided_source_path && !has_loaded_mappings && !has_configured_sources {
         result = result.with_warning(
-            "no mapping dataset paths configured; plugin has 0 mappings until datasets are provided",
+            "no mapping datasets configured; plugin has 0 mappings until datasets are provided",
         );
     }
 
@@ -251,4 +314,8 @@ pub fn parse_path_list(raw: &str) -> Vec<PathBuf> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .collect()
+}
+
+fn parse_urls(raw: &str) -> Vec<String> {
+    raw.split(',').map(|part| part.trim().to_owned()).collect()
 }
